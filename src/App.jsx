@@ -1,4 +1,8 @@
+// JE 預約系統 v2026.11.27-2 — 更新紀錄見 CHANGELOG.md
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+
+// 版號：改版當天日期；同一天第二次改加 -2。畫面最下方會顯示，方便比對線上與 GitHub 是否同一版
+const APP_VERSION = "v2026.11.27-2";
 
 /* ── Error Boundary ─────────────────────────────────────── */
 class ErrorBoundary extends React.Component {
@@ -2136,7 +2140,97 @@ function BookingFlow({ bookings, onBook, isMobile, stylistSettings, stylists=DEF
     });
   }, [sel.stylist, sel.date, sel.services, bookings, totalDuration, selSvcs, stylistSettings]);
 
+  // ── 個人 ⇄ 家庭 切換：兩邊各自保留，對方沒填時把已選的帶過去 ──
+  const [modeMsg, setModeMsg] = useState("");
+  const [slotMsg, setSlotMsg] = useState(""); // 送出前檢查發現時段已被訂走
+  useEffect(() => { if (sel.time) setSlotMsg(""); }, [sel.time]);
+  const isBlankMember = (m) => !m.name && !(m.services || []).length && !m.stylist;
+  const switchToGroup = () => {
+    let msg = "";
+    if (members.every(isBlankMember) && sel.services.length) {
+      const m1 = {
+        ...newMember(),
+        name: form.name || "",
+        services: [...sel.services],
+        stylist: sel.stylist === "any" ? AUTO_STYLIST : sel.stylist,
+        date: sel.date ? formatDate(sel.date) : null,
+        // 不指定設計師時改由「自動排時段」安排，時間先空著
+        time: sel.stylist === "any" ? null : (sel.time || null),
+        calDate: sel.date ? { y: sel.date.getFullYear(), m: sel.date.getMonth() } : newMember().calDate,
+      };
+      setMembers([m1, { ...newMember(), id: Date.now() + 1 }]);
+      setActiveMember(1);
+      msg = "已把剛才選的服務、設計師、時間帶入「成員 1」，請接著填其他家人";
+    } else if (members.every(isBlankMember)) {
+      setActiveMember(0);
+    }
+    setMemberStep(0); setBookMode("group"); setStep(0); setModeMsg(msg);
+  };
+  const switchToSingle = () => {
+    let msg = "", next = sel;
+    const src = members.find(m => (m.services || []).length);
+    if (!sel.services.length && src) {
+      let time = src.time || null;
+      if (time && !BOOK_SLOTS.includes(time)) { msg = `個人預約沒有 ${time} 這個時段，請重新選擇時間`; time = null; }
+      next = {
+        services: [...src.services],
+        stylist: src.stylist === AUTO_STYLIST ? "any" : (src.stylist || null),
+        date: src.date ? parseDate(src.date) : null,
+        time: src.stylist === AUTO_STYLIST ? null : time,
+      };
+      setSel(next);
+      msg = msg || `已帶入「${src.name || "成員 1"}」的服務${next.stylist ? "、設計師" : ""}${next.time ? "、時間" : ""}`;
+    }
+    // 直接跳到第一個還沒完成的步驟
+    const st = !next.services.length ? 0 : !next.stylist ? 1 : !(next.date && next.time) ? 2 : 3;
+    setBookMode("single"); setStep(st); setModeMsg(msg);
+  };
+
+  // ── 填到一半自動暫存（存在這支手機，24 小時內有效；送出或重新開始就清除）──
+  const DRAFT_KEY = "je_booking_draft";
+  const [draftRestored, setDraftRestored] = useState(false);
+  const draftReady = useRef(false);
+  useEffect(() => {
+    try {
+      const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null");
+      if (d && d.v === 1 && Date.now() - d.savedAt < 24 * 3600 * 1000 && d.step >= 0 && d.step <= 3) {
+        const t0 = new Date(); t0.setHours(0, 0, 0, 0);
+        // 時段可能已被別人訂走，所以「時間」一律不還原，請客人重新選；過期的日期也不還原
+        let date = d.sel?.date ? parseDate(d.sel.date) : null;
+        if (date && date < t0) date = null;
+        const sel0 = { services: d.sel?.services || [], stylist: d.sel?.stylist || null, date, time: null };
+        setSel(sel0);
+        setMembers((d.members && d.members.length ? d.members : [newMember()]).map(m =>
+          ({ ...m, time: null, date: m.date && parseDate(m.date) < t0 ? null : m.date })));
+        setForm(f => ({ ...f, ...(d.form || {}) }));
+        const group = d.bookMode === "group";
+        setBookMode(group ? "group" : "single");
+        setStep(group ? 0 : (!sel0.services.length ? 0 : !sel0.stylist ? 1 : 2));
+        setDraftRestored(true);
+      }
+    } catch {}
+    draftReady.current = true;
+  }, []);
+  useEffect(() => {
+    if (!draftReady.current) return;
+    try {
+      const filled = sel.services.length || members.some(m => !isBlankMember(m)) || form.name || form.phone;
+      if (step >= 0 && step <= 3 && filled) {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify({
+          v: 1, savedAt: Date.now(), step, bookMode,
+          sel: { ...sel, date: sel.date ? formatDate(sel.date) : null },
+          members: members.map(m => ({ ...m, date: m.date ? (typeof m.date === "string" ? m.date : formatDate(m.date)) : null })),
+          form: { name: form.name, phone: form.phone, notes: form.notes },
+        }));
+      } else if (step === 4 || step === -1) {
+        localStorage.removeItem(DRAFT_KEY);
+      }
+    } catch {}
+  }, [step, bookMode, sel, members, form]);
+
   const reset = () => {
+    try { localStorage.removeItem("je_booking_draft"); } catch {}
+    setDraftRestored(false); setModeMsg(""); setSlotMsg("");
     setStep(-1); setSel({services:[],stylist:null,date:null,time:null});
     setForm({name:"",phone:"",lineId:"",notes:""});
     setDone(null); setLineIdInput(""); setLinePasted(false);
@@ -2152,6 +2246,26 @@ function BookingFlow({ bookings, onBook, isMobile, stylistSettings, stylists=DEF
       .map(id => SERVICES_LOCAL_OUTER.find(x => x.id === id))
       .find(x => isPhoneOnlyService(x));
     if (blocked) { setPhoneOnlySvc(blocked); return; }
+
+    // 送出前再檢查一次：用最新的預約資料確認時段仍然有空（和畫面列出可選時段用同一套規則），
+    // 避免客人填資料的這段時間，時段剛好被別人訂走而重複預約
+    if (bookMode === "group") {
+      const taken = members.map((m, i) => ({ m, i })).filter(({ m, i }) => !memberSlots(m, i).includes(m.time));
+      if (taken.length) {
+        setMembers(prev => prev.map((m, i) => taken.some(t => t.i === i) ? { ...m, time: null } : m));
+        setActiveMember(taken[0].i); setMemberStep(2);
+        setSlotMsg(`抱歉，${taken.map(({ m }) => `「${m.name || "成員"}」的 ${m.time}`).join("、")} 剛剛已被預約，請重新選擇時間，或用「自動排時段」重新安排`);
+        try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {}
+        return;
+      }
+    } else if (!availableSlots.includes(sel.time)) {
+      const t = sel.time;
+      setSel(p => ({ ...p, time: null })); setStep(2);
+      setSlotMsg(`抱歉，${t} 剛剛已被預約，請重新選擇其他時間`);
+      try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {}
+      return;
+    }
+    setSlotMsg("");
 
     if (bookMode === "group") {
       // ── 送出前最終驗證：同組成員不可佔用同一位設計師的重疊時段 ──
@@ -2475,23 +2589,35 @@ function BookingFlow({ bookings, onBook, isMobile, stylistSettings, stylists=DEF
         </div>
       )}
 
-      {/* ── 預約模式選擇（step 0 之前） ── */}
-      {step===0 && bookMode === "single" && (
-        <div style={{ marginBottom:"1rem", display:"flex", gap:".6rem", justifyContent:"flex-end", alignItems:"center" }}>
-          <span style={{ fontSize:".76rem", color:"var(--ink3)" }}>預約類型：</span>
-          <button onClick={()=>{ setBookMode("group"); setMemberStep(0); setActiveMember(0); setMembers([newMember()]); }}
-            style={{ display:"flex", alignItems:"center", gap:".35rem", padding:".38rem .85rem", borderRadius:20, border:"1.5px solid var(--copper)", background:"var(--copper-bg)", color:"var(--copper)", fontSize:".76rem", fontWeight:600, cursor:"pointer", letterSpacing:".04em" }}>
-            👨‍👩‍👧 切換為家庭預約
-          </button>
-        </div>
-      )}
-      {step===0 && bookMode === "group" && (
-        <div style={{ marginBottom:"1rem", display:"flex", gap:".6rem", justifyContent:"flex-end", alignItems:"center" }}>
-          <span style={{ fontSize:".76rem", color:"var(--copper)", fontWeight:500 }}>👨‍👩‍👧 家庭團體預約</span>
-          <button onClick={()=>{ setBookMode("single"); setSel({services:[],stylist:null,date:null,time:null}); }}
-            style={{ padding:".3rem .7rem", borderRadius:20, border:"1px solid var(--line)", background:"var(--card)", color:"var(--ink3)", fontSize:".72rem", cursor:"pointer" }}>
-            切回單人
-          </button>
+      {/* ── 預約類型切換：個人 ⇄ 家庭，每一步都能切，已填的資料會保留／帶入 ── */}
+      {((bookMode === "single" && step >= 0 && step <= 3) || (bookMode === "group" && step === 0)) && (
+        <div style={{ marginBottom:"1rem" }}>
+          {draftRestored && (
+            <div data-draft-banner style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:".6rem", padding:".55rem .8rem", borderRadius:10, background:"rgba(120,160,200,.1)", border:"1px solid rgba(120,160,200,.3)", fontSize:".76rem", color:"var(--ink2)", marginBottom:".6rem" }}>
+              <span>已恢復您上次填到一半的預約，時段可能已被預約，請重新選擇時間</span>
+              <button onClick={reset} style={{ border:"none", background:"none", color:"var(--copper)", fontSize:".76rem", cursor:"pointer", textDecoration:"underline" }}>重新開始</button>
+            </div>
+          )}
+          <div style={{ display:"flex", justifyContent:"flex-end", alignItems:"center", gap:".5rem" }}>
+            <span style={{ fontSize:".76rem", color:"var(--ink3)" }}>預約類型：</span>
+            <div data-mode-switch style={{ display:"inline-flex", padding:3, borderRadius:22, background:"var(--card)", border:"1px solid var(--line)" }}>
+              {[["single","👤 個人"],["group","👨‍👩‍👧 家庭"]].map(([k, label]) => {
+                const on = bookMode === k;
+                return (
+                  <button key={k} onClick={() => { if (!on) (k === "group" ? switchToGroup() : switchToSingle()); }}
+                    style={{ padding:".34rem .85rem", borderRadius:18, border:"none", background:on?"var(--copper)":"transparent", color:on?"#fff":"var(--ink3)", fontSize:".76rem", fontWeight:on?600:400, cursor:on?"default":"pointer", transition:"all .18s" }}>
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {modeMsg && !slotMsg && (
+            <div data-mode-msg style={{ marginTop:".5rem", fontSize:".76rem", color:"var(--copper)", textAlign:"right" }}>✓ {modeMsg}</div>
+          )}
+          {slotMsg && (
+            <div data-slot-msg style={{ marginTop:".6rem", padding:".6rem .8rem", borderRadius:10, background:"rgba(200,80,80,.08)", border:"1px solid rgba(200,80,80,.3)", fontSize:".8rem", color:"#b04040", lineHeight:1.6 }}>⚠️ {slotMsg}</div>
+          )}
         </div>
       )}
 
@@ -2634,12 +2760,12 @@ function BookingFlow({ bookings, onBook, isMobile, stylistSettings, stylists=DEF
                       <div style={{ fontSize:".9rem", fontWeight:600, color:"var(--ink)" }}>
                         {m.name || `成員 ${idx+1}`}
                       </div>
-                      {done && (
+                      {svcs.length > 0 && (
                         <div style={{ fontSize:".72rem", color:"var(--ink3)", marginTop:".1rem", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>
-                          {svcs.map(s=>s.zh).join("＋")} · {stObj?.name || (m.stylist===AUTO_STYLIST ? "自動安排" : "")} · {m.date||""} {m.time||""}
+                          {svcs.map(s=>s.zh).join("＋")} · {stObj?.name || (m.stylist===AUTO_STYLIST ? "自動安排" : "尚未選設計師")} · {m.date||""} {m.time || (m.stylist ? "尚未選時間" : "")}
                         </div>
                       )}
-                      {!done && !isOpen && (
+                      {!svcs.length && !isOpen && (
                         <div style={{ fontSize:".72rem", color:"var(--ink4)" }}>點擊展開填寫</div>
                       )}
                     </div>
@@ -2899,7 +3025,7 @@ function BookingFlow({ bookings, onBook, isMobile, stylistSettings, stylists=DEF
           </div>
 
           <NavBtns
-            onBack={()=>{ setBookMode("single"); setSel({services:[],stylist:null,date:null,time:null}); }}
+            onBack={switchToSingle}
             onNext={confirmBook}
             nextLabel={`確認 ${members.length} 人預約 ✦`}
             nextDisabled={!allMembersComplete || !form.name || !form.phone}
@@ -6881,6 +7007,9 @@ export default function SalonApp() {
               )}
             </>
         }
+        <div data-app-version style={{ textAlign:"center", fontSize:".66rem", color:"var(--ink4)", marginTop:"2.4rem", letterSpacing:".08em" }}>
+          JE 預約系統 {APP_VERSION}
+        </div>
       </main>
 
     </div>
